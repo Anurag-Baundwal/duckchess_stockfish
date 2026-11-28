@@ -146,6 +146,7 @@ struct RootMove {
     bool        inexactLower  = false;  // By default root scores are exact, unless flagged as a
     bool        inexactUpper  = false;  // one-sided bound here. See also `enum Bound` in types.h
     bool        previousScoreExact = false;
+    bool        searched           = false;  // By the last search of the root
     int         selDepth           = 0;
     RootPVMoves pv, previousPV;
 };

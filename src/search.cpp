@@ -388,8 +388,21 @@ bool Search::Worker::iterative_deepening() {
             // high/low anymore.
             while (true)
             {
+                for (auto rm = rootMoves.begin() + pvIdx; rm != rootMoves.begin() + pvLast; ++rm)
+                    rm->searched = false;
+
                 nmrPly    = -1;
                 bestValue = search<Root>(rootPos, ss, alpha, beta, adjustedDepth);
+
+                // The root moves that the search pruned would keep their scores
+                // from an earlier search, which could sort them first. They get
+                // -VALUE_INFINITE, as the moves that fail low do. After a stop,
+                // the moves not searched keep their old scores, as in Stockfish.
+                if (!threads.stop)
+                    for (auto rm = rootMoves.begin() + pvIdx; rm != rootMoves.begin() + pvLast;
+                         ++rm)
+                        if (!rm->searched)
+                            rm->score = -VALUE_INFINITE;
 
                 // Bring the best move to the front. It is critical that sorting
                 // is done with a stable algorithm because all the values but the
@@ -949,8 +962,9 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
         }
 
         // Step 14. Pruning at shallow depth, as in wakwak. Only once we have a
-        // move that doesn't lose, and not at the root.
-        if (!rootNode && !is_loss(bestValue))
+        // move that doesn't lose. The root is pruned too: it has every chess
+        // move with every duck square.
+        if (!is_loss(bestValue))
         {
             // Duck refutations. If the opponent had a good reply to this chess
             // move with an earlier duck square, that reply is still there unless
@@ -1139,6 +1153,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
         {
             RootMove& rm = *std::find(rootMoves.begin(), rootMoves.end(), move);
 
+            rm.searched = true;
             rm.effort += nodes - nodeCount;
 
             u64 N      = nodes - nodeCount;
