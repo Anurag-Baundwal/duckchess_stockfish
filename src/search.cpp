@@ -1058,6 +1058,13 @@ Value Search::Worker::search(
 
             if (value < singularBeta)
                 extension = !PvNode && value + 61 < singularBeta ? 2 : 1;
+
+            // Multi-cut pruning, as in Stockfish: if the other moves fail high
+            // over beta too, the node fails high with more than one move, so
+            // return that value.
+            else if (value >= beta && !is_decisive(value))
+                return value;
+
             else if (ttData.value >= beta)
                 extension = -1;
         }
