@@ -392,7 +392,7 @@ bool Search::Worker::iterative_deepening() {
                     rm->searched = false;
 
                 nmrPly    = -1;
-                bestValue = search<Root>(rootPos, ss, alpha, beta, adjustedDepth);
+                bestValue = search<Root>(rootPos, ss, alpha, beta, adjustedDepth, false);
 
                 // The root moves that the search pruned would keep their scores
                 // from an earlier search, which could sort them first. They get
@@ -661,7 +661,8 @@ void Search::Worker::clear() { histories.clear(); }
 // in Stockfish; the missing steps are search features that this minimal search
 // leaves out for now.
 template<NodeType nodeType>
-Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
+Value Search::Worker::search(
+  Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, const bool cutNode) {
 
     constexpr bool PvNode   = nodeType != NonPV;
     constexpr bool rootNode = nodeType == Root;
@@ -673,6 +674,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
     assert(-VALUE_INFINITE <= alpha && alpha < beta && beta <= VALUE_INFINITE);
     assert(PvNode || (alpha == beta - 1));
     assert(0 < depth && depth < MAX_PLY);
+    assert(!(PvNode && cutNode));
 
     PVMoves   pv;
     StateInfo st;
@@ -847,7 +849,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
             accumulators.push_null();
             pos.do_null_move(st);
 
-            Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R);
+            Value nullValue = -search<NonPV>(pos, ss + 1, -beta, -beta + 1, depth - R, false);
 
             pos.undo_null_move();
             accumulators.pop();
@@ -861,7 +863,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
                     return nullValue;
 
                 nmrPly  = ss->ply;
-                Value v = search<NonPV>(pos, ss, beta - 1, beta, depth / 2);
+                Value v = search<NonPV>(pos, ss, beta - 1, beta, depth / 2, false);
                 nmrPly  = -1;
 
                 if (v >= beta)
@@ -1042,7 +1044,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
             Depth singularDepth = depth * 528 / 1024;
 
             ss->excludedMove = move;
-            value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth);
+            value = search<NonPV>(pos, ss, singularBeta - 1, singularBeta, singularDepth, cutNode);
             ss->excludedMove = Move::none();
 
             if (threads.stop.load(std::memory_order_relaxed))
@@ -1090,8 +1092,9 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
                 // after the first six is searched at a reduced depth first,
                 // then at full depth if it raises alpha. A move that attacks
                 // the enemy king is reduced less.
-                int r = 0;
-                if (depth >= 3 && searchedMoves > 6 && !capture)
+                bool lmr = depth >= 3 && searchedMoves > 6 && !capture;
+                int  r   = 0;
+                if (lmr)
                     r = reduction + 1030 * !PvNode + 1053 * !improving + 1034 * bool(bestMove)
                       + 1024 * (duckCounts[duck] > 1 + histories.duckCount[us][duck] / 32)
                       - 1057 * king_attacked(pos) - 67 * lmrHistory / 1024
@@ -1100,12 +1103,12 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
                 Depth d = std::min(std::max(newDepth - r / 1024, 1), newDepth);
 
                 ss->reduction = r;
-                value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d);
+                value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, lmr || !cutNode);
                 ss->reduction = 0;
 
                 // Step 19. Full-depth search when the reduced search raises alpha
                 if (value > alpha && d < newDepth)
-                    value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth);
+                    value = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, newDepth, !cutNode);
             }
 
             // Step 20. For PV nodes only, do a full PV search on the first move
@@ -1116,7 +1119,7 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
                 (ss + 1)->pv = &pv;
                 (ss + 1)->pv->clear();
 
-                value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth);
+                value = -search<PV>(pos, ss + 1, -beta, -alpha, newDepth, false);
             }
         }
 
