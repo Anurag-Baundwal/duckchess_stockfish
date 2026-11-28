@@ -19,6 +19,7 @@
 #include "nnue.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -63,6 +64,16 @@ struct alignas(64) Network {
 static_assert(sizeof(Network) == 2621568);
 
 Network* net;
+
+// For each mask of 8 bits, the positions of its set bits, lowest first
+constexpr auto NnzTable = [] {
+    std::array<std::array<std::uint16_t, 8>, 256> table{};
+    for (int mask = 0; mask < 256; ++mask)
+        for (int b = 0, k = 0; b < 8; ++b)
+            if (mask & (1 << b))
+                table[mask][k++] = std::uint16_t(b);
+    return table;
+}();
 
 bool mirrored(Square ksq) { return file_of(ksq) > FILE_D; }
 
@@ -206,29 +217,32 @@ void transform(const std::int16_t* us,
     }
 }
 
-// First hidden layer: only the non-zero groups of 4 inputs are multiplied
+// First hidden layer: only the non-zero groups of 4 inputs are multiplied.
+// Their indices are listed first, without branches: a comparison gives a bit
+// mask per 8 (AVX2) or 4 (NEON) groups, and a table the positions of its bits.
+// Two groups are multiplied at a time, into separate sums.
 void propagate_l1(const std::uint8_t* in, std::int32_t* out) {
 
     const std::int32_t* in32 = reinterpret_cast<const std::int32_t*>(in);
 
 #if defined(USE_AVX2)
-    std::uint16_t nnz[L1 / 4];
+    std::uint16_t nnz[L1 / 4 + 8];
     int           count = 0;
+
+    __m128i       base  = _mm_setzero_si128();
+    const __m128i eight = _mm_set1_epi16(8);
 
     for (int i = 0; i < L1 / 4; i += 8)
     {
         __m256i  v    = _mm256_load_si256(reinterpret_cast<const __m256i*>(in32 + i));
         unsigned mask = unsigned(
           _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(v, _mm256_setzero_si256()))));
+        __m128i idx = _mm_loadu_si128(reinterpret_cast<const __m128i*>(NnzTable[mask].data()));
 
-        while (mask)
-        {
-            nnz[count++] = std::uint16_t(i + __builtin_ctz(mask));
-            mask &= mask - 1;
-        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(nnz + count), _mm_add_epi16(base, idx));
+        count += __builtin_popcount(mask);
+        base = _mm_add_epi16(base, eight);
     }
-
-    __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
 
     auto dpbusd = [](__m256i acc, __m256i a, __m256i b) {
     #if defined(USE_AVXVNNI)
@@ -239,7 +253,25 @@ void propagate_l1(const std::uint8_t* in, std::int32_t* out) {
     #endif
     };
 
-    for (int k = 0; k < count; ++k)
+    __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+    __m256i acc2 = _mm256_setzero_si256(), acc3 = _mm256_setzero_si256();
+
+    int k = 0;
+    for (; k + 1 < count; k += 2)
+    {
+        const int      i0 = nnz[k], i1 = nnz[k + 1];
+        const __m256i  a0 = _mm256_set1_epi32(in32[i0]);
+        const __m256i  a1 = _mm256_set1_epi32(in32[i1]);
+        const __m256i* w0 = reinterpret_cast<const __m256i*>(net->l1w[i0]);
+        const __m256i* w1 = reinterpret_cast<const __m256i*>(net->l1w[i1]);
+
+        acc0 = dpbusd(acc0, a0, _mm256_load_si256(w0));
+        acc1 = dpbusd(acc1, a0, _mm256_load_si256(w0 + 1));
+        acc2 = dpbusd(acc2, a1, _mm256_load_si256(w1));
+        acc3 = dpbusd(acc3, a1, _mm256_load_si256(w1 + 1));
+    }
+
+    if (k < count)
     {
         const int      i = nnz[k];
         const __m256i  a = _mm256_set1_epi32(in32[i]);
@@ -249,6 +281,9 @@ void propagate_l1(const std::uint8_t* in, std::int32_t* out) {
         acc1 = dpbusd(acc1, a, _mm256_load_si256(w + 1));
     }
 
+    acc0 = _mm256_add_epi32(acc0, acc2);
+    acc1 = _mm256_add_epi32(acc1, acc3);
+
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), acc0);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 8), acc1);
 
@@ -256,19 +291,53 @@ void propagate_l1(const std::uint8_t* in, std::int32_t* out) {
         out[o] += net->l1b[o];
 
 #elif defined(USE_NEON_DOTPROD)
-    int32x4_t acc[4] = {vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0), vdupq_n_s32(0)};
+    std::uint16_t nnz[L1 / 4 + 8];
+    int           count = 0;
+
+    static const std::uint32_t Bits[4] = {1, 2, 4, 8};
+    const uint32x4_t           bits    = vld1q_u32(Bits);
+
+    for (int i = 0; i < L1 / 4; i += 4)
+    {
+        int32x4_t  v    = vld1q_s32(in32 + i);
+        unsigned   mask = vaddvq_u32(vandq_u32(vtstq_s32(v, v), bits));
+        uint16x8_t idx  = vaddq_u16(vld1q_u16(NnzTable[mask].data()), vdupq_n_u16(i));
+
+        vst1q_u16(nnz + count, idx);
+        count += __builtin_popcount(mask);
+    }
+
+    int32x4_t acc[8];
+    for (int j = 0; j < 8; ++j)
+        acc[j] = vdupq_n_s32(0);
 
     // The inputs are at most 127, so a signed dot product gives the same sums
-    for (int i = 0; i < L1 / 4; ++i)
-        if (in32[i])
+    int k = 0;
+    for (; k + 1 < count; k += 2)
+    {
+        const int       i0 = nnz[k], i1 = nnz[k + 1];
+        const int8x16_t a0 = vreinterpretq_s8_s32(vdupq_n_s32(in32[i0]));
+        const int8x16_t a1 = vreinterpretq_s8_s32(vdupq_n_s32(in32[i1]));
+
+        for (int j = 0; j < 4; ++j)
         {
-            const int8x16_t a = vreinterpretq_s8_s32(vdupq_n_s32(in32[i]));
-            for (int j = 0; j < 4; ++j)
-                acc[j] = vdotq_s32(acc[j], a, vld1q_s8(net->l1w[i] + 16 * j));
+            acc[j]     = vdotq_s32(acc[j], a0, vld1q_s8(net->l1w[i0] + 16 * j));
+            acc[j + 4] = vdotq_s32(acc[j + 4], a1, vld1q_s8(net->l1w[i1] + 16 * j));
         }
+    }
+
+    if (k < count)
+    {
+        const int       i = nnz[k];
+        const int8x16_t a = vreinterpretq_s8_s32(vdupq_n_s32(in32[i]));
+
+        for (int j = 0; j < 4; ++j)
+            acc[j] = vdotq_s32(acc[j], a, vld1q_s8(net->l1w[i] + 16 * j));
+    }
 
     for (int j = 0; j < 4; ++j)
-        vst1q_s32(out + 4 * j, vaddq_s32(acc[j], vld1q_s32(net->l1b + 4 * j)));
+        vst1q_s32(out + 4 * j,
+                  vaddq_s32(vaddq_s32(acc[j], acc[j + 4]), vld1q_s32(net->l1b + 4 * j)));
 
 #else
     for (int o = 0; o < L2; ++o)
