@@ -1091,11 +1091,14 @@ Value Search::Worker::search(
                 // Step 18. Late moves reduction, as in wakwak: a quiet move
                 // after the first six is searched at a reduced depth first,
                 // then at full depth if it raises alpha. A move that attacks
-                // the enemy king is reduced less.
+                // the enemy king is reduced less, and the moves of a cut node
+                // more, as in Stockfish (half its term, as wakwak's reductions
+                // already add a ply at every non-PV node).
                 bool lmr = depth >= 3 && searchedMoves > 6 && !capture;
                 int  r   = 0;
                 if (lmr)
                     r = reduction + 1030 * !PvNode + 1053 * !improving + 1034 * bool(bestMove)
+                      + (cutNode ? 2048 + 512 * !ttData.move : 0)
                       + 1024 * (duckCounts[duck] > 1 + histories.duckCount[us][duck] / 32)
                       - 1057 * king_attacked(pos) - 67 * lmrHistory / 1024
                       - 3018 * std::abs(correction) / 1024;
