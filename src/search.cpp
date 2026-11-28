@@ -870,9 +870,6 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
         }
     }
 
-    // Whether the king of the side to move is attacked, for the reductions
-    bool kingAttacked = king_attacked(pos);
-
     Color             us      = pos.side_to_move();
     Bitboard          threats = pos.threats(~us);
     ContinuationMoves contMoves{(ss - 1)->pieceTo, (ss - 2)->pieceTo, (ss - 4)->pieceTo};
@@ -1091,12 +1088,13 @@ Value Search::Worker::search(Position& pos, Stack* ss, Value alpha, Value beta, 
             {
                 // Step 18. Late moves reduction, as in wakwak: a quiet move
                 // after the first six is searched at a reduced depth first,
-                // then at full depth if it raises alpha.
+                // then at full depth if it raises alpha. A move that attacks
+                // the enemy king is reduced less.
                 int r = 0;
                 if (depth >= 3 && searchedMoves > 6 && !capture)
                     r = reduction + 1030 * !PvNode + 1053 * !improving + 1034 * bool(bestMove)
                       + 1024 * (duckCounts[duck] > 1 + histories.duckCount[us][duck] / 32)
-                      - 1057 * kingAttacked - 67 * lmrHistory / 1024
+                      - 1057 * king_attacked(pos) - 67 * lmrHistory / 1024
                       - 3018 * std::abs(correction) / 1024;
 
                 Depth d = std::min(std::max(newDepth - r / 1024, 1), newDepth);
