@@ -234,9 +234,10 @@ void MovePicker::sort_next(int end) {
                 tmp[count[bucket(first[i].value)]++] = first[i];
             std::copy(tmp, tmp + n, first);
 
-            // count[b] is now the end of bucket b
+            // count[b] is now the end of bucket b, counted from the cursor.
+            // Empty buckets are left out.
             for (int b = 0; b < Buckets; ++b)
-                if (bucketCount == 0 || count[b] != bucketEnds[bucketCount - 1])
+                if (count[b] != (b ? count[b - 1] : 0))
                     bucketEnds[bucketCount++] = cursor + count[b];
         }
     }
