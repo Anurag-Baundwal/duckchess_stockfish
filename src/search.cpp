@@ -666,6 +666,7 @@ Value Search::Worker::search(
 
     constexpr bool PvNode   = nodeType != NonPV;
     constexpr bool rootNode = nodeType == Root;
+    const bool     allNode  = !(PvNode || cutNode);
 
     // Dive into quiescence search when the depth reaches zero
     if (depth <= 0)
@@ -871,6 +872,11 @@ Value Search::Worker::search(
             }
         }
     }
+
+    // Step 11. Internal iterative reductions. At sufficient depth, reduce the
+    // depth of PV and cut nodes without a TT move, as in Stockfish.
+    if (!allNode && depth >= 6 && !ttData.move)
+        depth--;
 
     Color             us      = pos.side_to_move();
     Bitboard          threats = pos.threats(~us);
