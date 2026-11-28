@@ -1264,6 +1264,10 @@ Value Search::Worker::search(
         }
     }
 
+    // Adjust the best value of a fail high toward beta, as in Stockfish
+    if (bestValue >= beta && !is_decisive(bestValue) && !is_decisive(alpha))
+        bestValue = (bestValue * depth + beta) / (depth + 1);
+
     // Step 23. Check for a position without moves: without a chess move, the
     // side to move has won.
     if (!moveCount)
